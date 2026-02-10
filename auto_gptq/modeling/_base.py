@@ -2,7 +2,7 @@ import copy
 import logging
 import os
 from os.path import isdir, join
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Union, Any
 
 import accelerate
 import torch
@@ -130,48 +130,75 @@ class BaseGPTQForCausalLM(nn.Module, PushToHubMixin):
 
     def _prepare_examples_for_quantization(
         self,
-        examples: List[Dict[str, Union[List[int], torch.LongTensor]]],
+        examples: List[Dict[str, Any]],
         batch_size: int = 1,
     ):
-        def _convert_tensor_to_list(tensor):
-            if isinstance(tensor, torch.Tensor):
-                if len(tensor.shape) == 1:
-                    tensor = tensor.unsqueeze(0)
-                tensor = tensor.long()
-                return tensor.cpu().numpy().tolist()
-            return [tensor]
+        if examples and "input_ids" in examples[0]:
 
-        new_examples = []
-        for example in examples:
-            input_ids = _convert_tensor_to_list(example["input_ids"])
-            attention_mask = _convert_tensor_to_list(example["attention_mask"])
-            if "labels" in example:
-                labels = _convert_tensor_to_list(example["labels"])
-            elif "label" in example:
-                labels = _convert_tensor_to_list(example["label"])
-            elif "label_ids" in example:
-                labels = _convert_tensor_to_list(example["label_ids"])
-            else:
-                labels = copy.deepcopy(input_ids)
-            new_examples.append(
-                {
-                    "input_ids": input_ids,
-                    "attention_mask": attention_mask,
-                    "labels": labels,
-                }
-            )
-        pad_token_id = self.config.pad_token_id
-        if not pad_token_id:
-            pad_token_id = self.config.eos_token_id
+            def _convert_tensor_to_list(tensor):
+                if isinstance(tensor, torch.Tensor):
+                    if len(tensor.shape) == 1:
+                        tensor = tensor.unsqueeze(0)
+                    tensor = tensor.long()
+                    return tensor.cpu().numpy().tolist()
+                return [tensor]
 
-        new_examples = [
-            collate_data(new_examples[start : start + batch_size], pad_token_id)
-            for start in range(0, len(new_examples), batch_size)
-        ]
-        for new_example in new_examples:
-            del new_example["labels"]
+            new_examples = []
+            for example in examples:
+                input_ids = _convert_tensor_to_list(example["input_ids"])
+                attention_mask = _convert_tensor_to_list(example["attention_mask"])
+                if "labels" in example:
+                    labels = _convert_tensor_to_list(example["labels"])
+                elif "label" in example:
+                    labels = _convert_tensor_to_list(example["label"])
+                elif "label_ids" in example:
+                    labels = _convert_tensor_to_list(example["label_ids"])
+                else:
+                    labels = copy.deepcopy(input_ids)
+                new_examples.append(
+                    {
+                        "input_ids": input_ids,
+                        "attention_mask": attention_mask,
+                        "labels": labels,
+                    }
+                )
+            pad_token_id = self.config.pad_token_id
+            if not pad_token_id:
+                pad_token_id = self.config.eos_token_id
 
-        return new_examples
+            new_examples = [
+                collate_data(new_examples[start : start + batch_size], pad_token_id)
+                for start in range(0, len(new_examples), batch_size)
+            ]
+            for new_example in new_examples:
+                del new_example["labels"]
+
+            return new_examples
+        else:
+            # Add SD3/DiT (General Tensor)
+            new_examples = []
+            for example in examples:
+                processed_example = {}
+                for k, v in example.items():
+                    if torch.is_tensor(v):
+                        if v.dtype == torch.float32:
+                            v = v.to(torch.float16)
+                        if len(v.shape) == 1:
+                            v = v.unsqueeze(0)
+                        if k == "timestep" and len(v.shape) > 1:
+                            v = v.reshape(-1)
+
+                        processed_example[k] = v
+
+                    elif isinstance(v, list):
+                        processed_example[k] = [
+                            t.to(torch.float16) if (torch.is_tensor(t) and t.dtype == torch.float32) else t 
+                            for t in v
+                        ]
+                    else:
+                        processed_example[k] = v
+                new_examples.append(processed_example)
+            return new_examples
 
     @torch.inference_mode()
     def quantize(
@@ -223,10 +250,16 @@ class BaseGPTQForCausalLM(nn.Module, PushToHubMixin):
             layer_input = []
             for inp in args:
                 layer_input.append(move_to_device(inp, data_device))
+
+            # [Fix for SD3/Diffusers] 
+            if "hidden_states" in kwargs:
+                layer_input.append(move_to_device(kwargs["hidden_states"], data_device))
+
             layer_inputs.append(layer_input)
 
-            # Keyword arguments.
-            if kwargs["attention_mask"] is not None:
+            # if kwargs["attention_mask"] is not None:
+            attention_mask = kwargs.get("attention_mask", None)
+            if attention_mask is not None:
                 attention_masks.append(kwargs["attention_mask"].to(data_device))
             else:
                 attention_masks.append(None)
@@ -264,13 +297,18 @@ class BaseGPTQForCausalLM(nn.Module, PushToHubMixin):
         handle = layers[0].register_forward_pre_hook(store_input_hook, with_kwargs=True)
         for example in examples:
             for k, v in example.items():
-                if len(v.shape) == 1:
-                    v = v.unsqueeze(0)
-                example[k] = move_to_device(v, cur_layer_device)
+                if torch.is_tensor(v):
+                    example[k] = move_to_device(v, cur_layer_device)
+                elif isinstance(v, list):
+                    example[k] = [
+                        move_to_device(item, cur_layer_device) if torch.is_tensor(item) else item
+                        for item in v
+                    ]
             try:
                 self.model(**example)
             except ValueError:
                 pass
+
         handle.remove()
 
         move_to_device(layers[0], CPU if force_layer_back_to_cpu else cur_layer_device)
@@ -322,8 +360,12 @@ class BaseGPTQForCausalLM(nn.Module, PushToHubMixin):
                     for k, layer_inp in enumerate(layer_inputs[j]):
                         layer_input.append(move_to_device(layer_inp, cur_layer_device))
 
-                    layer_attention_mask = move_to_device(attention_masks[j], cur_layer_device)
-                    additional_layer_inputs = {"attention_mask": layer_attention_mask}
+                    additional_layer_inputs = {}
+                    if attention_masks and attention_masks[j] is not None:
+                        additional_layer_inputs["attention_mask"] = move_to_device(
+                            attention_masks[j], cur_layer_device
+                        )
+
                     layer_position_ids = (
                         None if not position_ids else move_to_device(position_ids[j], cur_layer_device)
                     )
@@ -356,17 +398,28 @@ class BaseGPTQForCausalLM(nn.Module, PushToHubMixin):
                 for k, layer_inp in enumerate(layer_inputs[j]):
                     layer_input.append(move_to_device(layer_inp, cur_layer_device))
 
-                layer_attention_mask = move_to_device(attention_masks[j], cur_layer_device)
-                additional_layer_inputs = {"attention_mask": layer_attention_mask}
+                additional_layer_inputs = {}
+                if attention_masks and attention_masks[j] is not None:
+                    additional_layer_inputs["attention_mask"] = move_to_device(
+                        attention_masks[j], cur_layer_device
+                    )
+
                 layer_position_ids = None if not position_ids else move_to_device(position_ids[j], cur_layer_device)
                 if layer_position_ids is not None:
                     additional_layer_inputs["position_ids"] = layer_position_ids
                 for k, v in layer_input_kwargs[j].items():
                     additional_layer_inputs[k] = nested_move_to_device(v, cur_layer_device)
+
+                layer_output = layer(*layer_input, **additional_layer_inputs)
+                if isinstance(layer_output, tuple):
+                    layer_output = layer_output[0]
+
+
                 layer_output = move_to_device(
-                    layer(*layer_input, **additional_layer_inputs)[0],
+                    layer_output,
                     cur_layer_device if cache_examples_on_gpu else CPU,
                 )
+
                 layer_outputs.append([layer_output])
 
             layers[i] = move_to_device(layer, CPU if force_layer_back_to_cpu else cur_layer_device)
